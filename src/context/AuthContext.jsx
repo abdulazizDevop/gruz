@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
 import {
   collection,
   doc,
@@ -6,11 +6,11 @@ import {
   setDoc,
   deleteDoc,
   updateDoc,
-  getDocs,
+  getDocsFromServer,
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { DEFAULT_DYNAMIC_LABELS } from '../lib/roles';
+import { DEFAULT_DYNAMIC_LABELS, dedupeRoles } from '../lib/roles';
 import { registerFcmToken } from '../lib/notifications';
 
 const AuthContext = createContext();
@@ -24,8 +24,18 @@ const DEFAULT_USERS = [
   { id: '4', name: 'Склад 1', password: '123', role: 'warehouse' },
 ];
 
+// Both seeds ask the SERVER whether the collection is empty, never the local
+// cache. Plain getDocs() falls back to the cache when the backend doesn't
+// answer in time, and on a device with an empty cache (new phone, cleared
+// storage) that fallback is an empty snapshot — indistinguishable from "the
+// database is empty". The app then seeded the defaults again on top of live
+// data: 18 extra copies of every default role between April and December
+// 2026, and once (2026-05-20) the default users too, which reset user "1" and
+// brought back "Админ 1" / "Склад 1" with their factory passwords.
+// getDocsFromServer() rejects when the server can't be reached, so a slow or
+// offline start now simply skips seeding.
 const seedUsersIfEmpty = async () => {
-  const snap = await getDocs(collection(db, 'users'));
+  const snap = await getDocsFromServer(collection(db, 'users'));
   if (!snap.empty) return;
   const batch = writeBatch(db);
   DEFAULT_USERS.forEach(u => {
@@ -35,11 +45,13 @@ const seedUsersIfEmpty = async () => {
 };
 
 const seedRolesIfEmpty = async () => {
-  const snap = await getDocs(collection(db, 'roles'));
+  const snap = await getDocsFromServer(collection(db, 'roles'));
   if (!snap.empty) return;
   const batch = writeBatch(db);
   DEFAULT_DYNAMIC_LABELS.forEach((label, idx) => {
-    const id = `role_${Date.now()}_${idx}`;
+    // Fixed ids, not Date.now(): if two devices ever seed at the same moment
+    // they write the same six documents instead of twelve.
+    const id = `role_default_${idx}`;
     batch.set(doc(db, 'roles', id), {
       id,
       key: label,
@@ -52,7 +64,10 @@ const seedRolesIfEmpty = async () => {
 
 export const AuthProvider = ({ children }) => {
   const [users, setUsers] = useState([]);
-  const [roles, setRoles] = useState([]);
+  // Every document in `roles`, copies included — deleteRole needs them all.
+  const [roleDocs, setRoleDocs] = useState([]);
+  // What the UI works with: one role per key.
+  const roles = useMemo(() => dedupeRoles(roleDocs), [roleDocs]);
   const [loaded, setLoaded] = useState(false);
 
   const [currentUser, setCurrentUser] = useState(() => {
@@ -84,7 +99,7 @@ export const AuthProvider = ({ children }) => {
       collection(db, 'roles'),
       snap => {
         const list = snap.docs.map(d => ({ ...d.data(), id: d.id }));
-        setRoles(list);
+        setRoleDocs(list);
       },
       err => console.warn('[auth] roles onSnapshot error:', err),
     );
@@ -169,7 +184,13 @@ export const AuthProvider = ({ children }) => {
     setCurrentUser(prev => ({ ...prev, ...updates }));
   };
 
-  const addRole = async (rawLabel) => {
+  // Synchronous on purpose. Validation throws right away; the write itself is
+  // returned as `saved` instead of being awaited. Firestore shows the new
+  // role in the list immediately from its local cache, but the promise only
+  // settles when the server confirms — on a slow connection that took long
+  // enough for the form to sit there with a disabled button and the text
+  // still in the input, which read as "it won't add".
+  const addRole = (rawLabel) => {
     const label = (rawLabel || '').trim();
     if (!label) throw new Error('EMPTY_LABEL');
     if (label.length < 2) throw new Error('TOO_SHORT');
@@ -180,13 +201,13 @@ export const AuthProvider = ({ children }) => {
     const existsDynamic = roles.some(r => (r.label || '').toLowerCase() === normalized);
     if (existsDynamic) throw new Error('DUPLICATE');
     const id = `role_${Date.now()}`;
-    await setDoc(doc(db, 'roles', id), {
+    const saved = setDoc(doc(db, 'roles', id), {
       id,
       key: label,
       label,
       createdAt: new Date().toISOString(),
     });
-    return id;
+    return { id, saved };
   };
 
   const deleteRole = async (id) => {
@@ -194,7 +215,12 @@ export const AuthProvider = ({ children }) => {
     if (!role) return;
     const usedBy = users.filter(u => u.role === role.key).length;
     if (usedBy > 0) throw new Error(`IN_USE:${usedBy}`);
-    await deleteDoc(doc(db, 'roles', id));
+    // Remove every document with this key, not just the one on screen:
+    // otherwise a hidden copy takes its place and the role "won't delete".
+    const copies = roleDocs.filter(r => (r.key ?? r.label) === role.key);
+    const batch = writeBatch(db);
+    copies.forEach(r => batch.delete(doc(db, 'roles', r.id)));
+    await batch.commit();
   };
 
   const countUsersByRole = (roleKey) => users.filter(u => u.role === roleKey).length;

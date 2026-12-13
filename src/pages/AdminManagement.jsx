@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '../context/AuthContext';
 import {
-  UserPlus, Search, Shield, Trash2, X, Eye, EyeOff, Package, ShoppingCart, Wrench, Settings, AlertCircle, Plus, Briefcase, Edit2, Hash
+  UserPlus, Search, Shield, Trash2, X, Eye, EyeOff, Package, ShoppingCart, Wrench, Settings, AlertCircle, Plus, Briefcase, Edit2, Hash, Check
 } from 'lucide-react';
 import { useOrders } from '../context/OrderContext';
 import { required, minLength } from '../lib/validation';
@@ -15,7 +15,16 @@ const AdminManagement = () => {
   const allRoles = getAllRoles(roles);
   const [newRoleLabel, setNewRoleLabel] = useState('');
   const [roleError, setRoleError] = useState('');
-  const [roleAdding, setRoleAdding] = useState(false);
+  // Label of the role that was just added — drives the green confirmation
+  // line and the highlight on the new row.
+  const [roleAdded, setRoleAdded] = useState('');
+  // Example for the placeholder: a role that isn't in the list yet. It used to
+  // be a fixed "Подготовщик", which already exists — following the hint got
+  // the admin a "duplicate" error.
+  const roleExample =
+    ['Упаковщик', 'Грузчик', 'Стекольщик', 'Монтажник', 'Шлифовщик'].find(
+      (name) => !roles.some((r) => (r.label || '').toLowerCase() === name.toLowerCase()),
+    ) || 'Новая должность';
   const [counterInput, setCounterInput] = useState('');
   const [counterSaving, setCounterSaving] = useState(false);
   const [counterSuccess, setCounterSuccess] = useState(false);
@@ -181,7 +190,7 @@ const AdminManagement = () => {
     if (formErrors[key]) setFormErrors(prev => ({ ...prev, [key]: null }));
   };
 
-  const handleAddRole = async (e) => {
+  const handleAddRole = (e) => {
     e.preventDefault();
     setRoleError('');
     const label = newRoleLabel.trim();
@@ -193,19 +202,28 @@ const AdminManagement = () => {
       setRoleError('Минимум 2 символа');
       return;
     }
-    setRoleAdding(true);
+    let saved;
     try {
-      await addRole(label);
-      setNewRoleLabel('');
+      ({ saved } = addRole(label));
     } catch (err) {
       const code = err?.message || '';
-      if (code === 'DUPLICATE') setRoleError('Такая должность уже есть');
+      if (code === 'DUPLICATE') setRoleError(`Должность «${label}» уже есть в списке`);
       else if (code === 'RESERVED') setRoleError('Это системная роль, выберите другое имя');
       else if (code === 'TOO_SHORT') setRoleError('Минимум 2 символа');
       else setRoleError('Не удалось сохранить');
-    } finally {
-      setRoleAdding(false);
+      return;
     }
+    // The role is already in the list (Firestore applies the write locally
+    // first), so the form is cleared and confirmed right away. Waiting for
+    // the server here left the input filled and the button disabled for as
+    // long as the connection took.
+    setNewRoleLabel('');
+    setRoleAdded(label);
+    setTimeout(() => setRoleAdded((cur) => (cur === label ? '' : cur)), 4000);
+    saved.catch(() => {
+      setRoleAdded('');
+      setRoleError(`Не удалось сохранить «${label}» — проверьте интернет и попробуйте ещё раз`);
+    });
   };
 
   const handleDeleteRole = async (role) => {
@@ -320,30 +338,39 @@ const AdminManagement = () => {
           </div>
         </div>
         <div className="p-5 space-y-4">
-          <form onSubmit={handleAddRole} className="flex gap-2">
-            <div className="flex-1">
+          {/* Messages sit under the whole row, not inside the input column:
+              there they wrapped into a narrow strip and stretched the button
+              to the height of the text. */}
+          <form onSubmit={handleAddRole}>
+            <div className="flex gap-2">
               <input
                 type="text"
                 value={newRoleLabel}
                 onChange={(e) => { setNewRoleLabel(e.target.value); if (roleError) setRoleError(''); }}
-                placeholder="Например: Подготовщик"
-                className={`w-full bg-white/[0.04] border rounded-xl py-3 px-4 focus:outline-none text-sm ${
+                placeholder={`Например: ${roleExample}`}
+                aria-label="Название должности"
+                className={`flex-1 min-w-0 bg-white/[0.04] border rounded-xl py-3 px-4 focus:outline-none text-sm ${
                   roleError ? 'border-red-500/50' : 'border-white/[0.06] focus:border-[#e8de8c]/30'
                 }`}
               />
-              {roleError && (
-                <p className="text-[11px] text-red-400 mt-1 flex items-center gap-1">
-                  <AlertCircle size={11} /> {roleError}
-                </p>
-              )}
+              <button
+                type="submit"
+                disabled={!newRoleLabel.trim()}
+                className="px-5 py-3 bg-[#e8de8c] hover:bg-[#d4cb7a] disabled:opacity-50 text-black font-semibold rounded-xl text-sm flex items-center gap-2 shrink-0"
+              >
+                <Plus size={16} /> Добавить
+              </button>
             </div>
-            <button
-              type="submit"
-              disabled={roleAdding || !newRoleLabel.trim()}
-              className="px-5 py-3 bg-[#e8de8c] hover:bg-[#d4cb7a] disabled:opacity-50 text-black font-semibold rounded-xl text-sm flex items-center gap-2 shrink-0"
-            >
-              <Plus size={16} /> Добавить
-            </button>
+            {roleError && (
+              <p role="alert" className="text-xs text-red-400 mt-2 flex items-start gap-1.5">
+                <AlertCircle size={13} className="shrink-0 mt-px" /> {roleError}
+              </p>
+            )}
+            {roleAdded && !roleError && (
+              <p role="status" className="text-xs text-emerald-400 mt-2 flex items-start gap-1.5">
+                <Check size={13} className="shrink-0 mt-px" /> Должность «{roleAdded}» добавлена
+              </p>
+            )}
           </form>
 
           {roles.length === 0 ? (
@@ -355,7 +382,9 @@ const AdminManagement = () => {
                 return (
                   <div
                     key={role.id}
-                    className="flex items-center justify-between gap-2 p-3 bg-white/[0.03] border border-white/[0.04] rounded-xl"
+                    className={`flex items-center justify-between gap-2 p-3 bg-white/[0.03] border rounded-xl transition-colors ${
+                      roleAdded && role.label === roleAdded ? 'border-emerald-400/50' : 'border-white/[0.04]'
+                    }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <Wrench size={14} className="text-emerald-400 shrink-0" />

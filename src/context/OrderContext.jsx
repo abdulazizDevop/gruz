@@ -7,7 +7,7 @@ import {
   deleteDoc,
   updateDoc,
   getDoc,
-  getDocs,
+  getDocsFromServer,
   writeBatch,
   runTransaction,
   arrayUnion,
@@ -37,7 +37,9 @@ const seedOnce = async (collName, defaults) => {
   const flags = flagSnap.exists() ? flagSnap.data() : {};
   if (flags[collName]) return;
 
-  const snap = await getDocs(collection(db, collName));
+  // Server only — see the note on seedUsersIfEmpty in AuthContext: an empty
+  // local cache must never be read as "the collection is empty".
+  const snap = await getDocsFromServer(collection(db, collName));
   if (snap.empty) {
     const batch = writeBatch(db);
     defaults.forEach(item => {
